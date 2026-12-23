@@ -18,8 +18,8 @@ def expected_params(cfg):
 class ConfigTests(unittest.TestCase):
     def test_parameter_budget(self):
         total = GPT(ARCH).num_params()
-        self.assertGreaterEqual(total, 45_000_000)
-        self.assertLessEqual(total, 50_000_000)
+        self.assertGreaterEqual(total, 475_000_000)
+        self.assertLessEqual(total, 500_000_000)
 
     def test_module_matches_intended_architecture(self):
         self.assertEqual(GPT(ARCH).num_params(), expected_params(ARCH))

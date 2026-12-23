@@ -42,7 +42,8 @@ def generate(model, cfg, tokenizer, prompt, new_tokens, temperature, top_k, devi
 
     room = cfg.max_seq_len - len(ids)
     idx = torch.tensor([ids], dtype=torch.long, device=device)
-    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=device == "cuda"):
+    amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    with torch.no_grad(), torch.autocast("cuda", dtype=amp_dtype, enabled=device == "cuda"):
         out = model.generate(idx, min(new_tokens, room), temperature=temperature, top_k=top_k)
 
     eos = tokenizer.token_to_id("<eos>")

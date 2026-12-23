@@ -7,6 +7,11 @@ stopped at any point and continued later without a warm restart.
 
 Run from the project root:
     .\\.venv\\Scripts\\python.exe -u -m model.train --run-dir model/runs/main
+
+Multi-epoch runs on a small corpus (e.g. Colab + TinyStories):
+    python -m model.train --run-dir model/runs/ts500m --data-dir model/data \
+        --epochs 2 --precision fp16 --val-every 200 --sample-every 200 \
+        --checkpoint-every 0
 """
 
 import argparse
@@ -37,22 +42,41 @@ def lr_at(step, total, peak, warmup, min_ratio):
     return peak * (min_ratio + (1 - min_ratio) * 0.5 * (1 + math.cos(math.pi * progress)))
 
 
-def batch_at(data, offset, micro, seq, device):
-    chunk = np.array(data[offset : offset + micro * seq + 1], dtype=np.int64)
+def half_epoch_steps(steps_per_epoch):
+    """Checkpoint twice per epoch: at the halfway mark and at the epoch boundary."""
+    return max(1, steps_per_epoch // 2)
+
+
+def batch_at(data, offset, micro, seq, device, wrap_len=None):
+    """Read a contiguous block of (micro, seq) input/target pairs.
+
+    When wrap_len is given, offsets wrap modulo the corpus so a small dataset
+    can be traversed for multiple epochs while keeping exact step-based resume.
+    """
+    span = micro * seq + 1
+    n = len(data)
+    if wrap_len is None:
+        chunk = np.array(data[offset : offset + span], dtype=np.int64)
+    else:
+        # Always index modulo the corpus so the tail of one epoch flows cleanly
+        # into the start of the next without ever reading past the end.
+        start = offset % wrap_len
+        indices = np.arange(start, start + span) % n
+        chunk = np.asarray(data[indices], dtype=np.int64)
     x = torch.from_numpy(chunk[:-1]).reshape(micro, seq).to(device, non_blocking=True)
     y = torch.from_numpy(chunk[1:]).reshape(micro, seq).to(device, non_blocking=True)
     return x, y
 
 
 @torch.no_grad()
-def evaluate(model, data, device, micro, seq, token_budget):
+def evaluate(model, data, device, micro, seq, token_budget, amp_dtype=torch.bfloat16):
     model.eval()
     total, seen = 0.0, 0
     span = micro * seq
     token_budget = min(token_budget, len(data))
     for offset in range(0, token_budget - span - 1, span):
         x, y = batch_at(data, offset, micro, seq, device)
-        with torch.autocast("cuda", dtype=torch.bfloat16):
+        with torch.autocast("cuda", dtype=amp_dtype, enabled=device == "cuda"):
             _, loss = model(x, y)
         total += loss.item() * y.numel()
         seen += y.numel()
@@ -61,15 +85,17 @@ def evaluate(model, data, device, micro, seq, token_budget):
 
 
 @torch.no_grad()
-def sample(model, tokenizer, device, max_new_tokens=200):
+def sample(model, tokenizer, device, max_new_tokens=200, amp_dtype=torch.bfloat16):
     model.eval()
     idx = torch.tensor([tokenizer.encode("<bos>").ids], dtype=torch.long, device=device)
-    out = model.generate(idx, max_new_tokens, temperature=0.8, top_k=50)
+    with torch.autocast("cuda", dtype=amp_dtype, enabled=device == "cuda"):
+        out = model.generate(idx, max_new_tokens, temperature=0.8, top_k=50)
     model.train()
     return tokenizer.decode(out[0].tolist())
 
 
-def save_checkpoint(path, model, optimizer, step, val_loss, tokens_per_step, best_val=float("inf")):
+def save_checkpoint(path, model, optimizer, step, val_loss, tokens_per_step,
+                    best_val=float("inf"), scaler=None, extra=None):
     payload = {
         "model": model.state_dict(),
         "optimizer": optimizer.state_dict(),
@@ -80,9 +106,13 @@ def save_checkpoint(path, model, optimizer, step, val_loss, tokens_per_step, bes
         "tokens_seen": step * tokens_per_step,
         "arch": asdict(ARCH),
     }
+    if scaler is not None:
+        payload["scaler"] = scaler.state_dict()
+    if extra:
+        payload.update(extra)
     tmp = path.with_name(path.name + ".tmp")
-    # A checkpoint is 535 MB. Writing it can fail transiently when something else
-    # saturates the disk, which should not kill a multi-day run: retry instead.
+    # A checkpoint can be ~1 GB. Writing it can fail transiently when something
+    # else saturates the disk, which should not kill a multi-day run: retry instead.
     last_error = None
     for attempt in range(3):
         try:
@@ -113,7 +143,17 @@ def main():
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--data-dir", type=Path, default=DATA)
     parser.add_argument("--resume", type=Path)
-    parser.add_argument("--max-steps", type=int, default=TRAIN.total_steps)
+    parser.add_argument("--max-steps", type=int, default=None)
+    parser.add_argument("--epochs", type=int, default=1,
+                        help="passes over train.bin; >1 enables wrap and half-epoch checkpoints")
+    parser.add_argument("--wrap", action="store_true",
+                        help="wrap token offsets modulo corpus length (auto for --epochs > 1)")
+    parser.add_argument("--half-epoch-ckpt", action="store_true",
+                        help="save a checkpoint every half epoch (auto for --epochs > 1)")
+    parser.add_argument("--precision", choices=["bf16", "fp16"], default="bf16",
+                        help="bf16 for Ada/Ampere+, fp16 for T4 and other Turing GPUs")
+    parser.add_argument("--micro-batch", type=int, default=TRAIN.micro_batch)
+    parser.add_argument("--grad-accum", type=int, default=TRAIN.grad_accum)
     parser.add_argument("--checkpoint-every", type=int, default=200)
     parser.add_argument("--val-every", type=int, default=250)
     parser.add_argument("--sample-every", type=int, default=500)
@@ -133,6 +173,13 @@ def main():
     if not (args.data_dir / "train.bin").exists():
         raise SystemExit(f"missing corpus: {args.data_dir / 'train.bin'}; run `python -m model.data` first")
 
+    wrap = args.wrap or args.epochs > 1
+    half_ckpt = args.half_epoch_ckpt or args.epochs > 1
+    micro, seq, accum = args.micro_batch, TRAIN.seq_len, args.grad_accum
+    tokens_per_step = micro * seq * accum
+    amp_dtype = torch.float16 if args.precision == "fp16" else torch.bfloat16
+    scaler = torch.amp.GradScaler("cuda", enabled=(args.precision == "fp16"))
+
     torch.manual_seed(TRAIN.seed)
     device = "cuda"
     model = GPT(ARCH).cuda()
@@ -145,65 +192,95 @@ def main():
         lr=TRAIN.lr, betas=(TRAIN.beta1, TRAIN.beta2),
     )
 
+    train_data = np.memmap(args.data_dir / "train.bin", dtype=np.uint16, mode="r")
+    val_data = np.memmap(args.data_dir / "val.bin", dtype=np.uint16, mode="r")
+    steps_per_epoch = max(1, len(train_data) // tokens_per_step)
+    half = half_epoch_steps(steps_per_epoch)
+    if args.max_steps is not None:
+        max_steps = args.max_steps
+    elif wrap:
+        max_steps = steps_per_epoch * args.epochs
+    else:
+        max_steps = TRAIN.total_steps
+    if not wrap:
+        needed = max_steps * tokens_per_step + 1
+        if len(train_data) < needed:
+            raise SystemExit(f"corpus has {len(train_data):,} tokens but {needed:,} are needed")
+
+    extra = {
+        "precision": args.precision,
+        "epochs": args.epochs,
+        "wrap": wrap,
+        "steps_per_epoch": steps_per_epoch,
+        "half_epoch_steps": half,
+        "micro_batch": micro,
+        "grad_accum": accum,
+    }
     step, val_loss, best_val = 0, float("inf"), float("inf")
     if args.resume:
         checkpoint = torch.load(args.resume, map_location=device, weights_only=False)
-        if checkpoint["tokens_per_step"] != TRAIN.tokens_per_step:
+        if checkpoint["tokens_per_step"] != tokens_per_step:
             raise SystemExit("checkpoint batch geometry does not match the current schedule")
         model.load_state_dict(checkpoint["model"])
         optimizer.load_state_dict(checkpoint["optimizer"])
+        if scaler.is_enabled() and "scaler" in checkpoint:
+            scaler.load_state_dict(checkpoint["scaler"])
         step = checkpoint["step"]
         val_loss = checkpoint.get("val_loss", float("inf"))
         best_val = checkpoint.get("best_val", float("inf"))
         print(f"resumed from {args.resume} at step {step}", flush=True)
     else:
         (run_dir / "config.json").write_text(
-            json.dumps({"arch": asdict(ARCH), "train": asdict(TRAIN)}, indent=2))
-
-    train_data = np.memmap(args.data_dir / "train.bin", dtype=np.uint16, mode="r")
-    val_data = np.memmap(args.data_dir / "val.bin", dtype=np.uint16, mode="r")
-    needed = args.max_steps * TRAIN.tokens_per_step + 1
-    if len(train_data) < needed:
-        raise SystemExit(f"corpus has {len(train_data):,} tokens but {needed:,} are needed")
+            json.dumps({"arch": asdict(ARCH), "train": asdict(TRAIN), "run": extra}, indent=2))
 
     tokenizer = None
     if args.sample_every > 0:
         from tokenizers import Tokenizer
         tokenizer = Tokenizer.from_file(str(HERE.parent / "tokenizer" / "artifacts" / "tokenizer.json"))
 
-    micro, seq = TRAIN.micro_batch, TRAIN.seq_len
     span = micro * seq
-    print(f"training {model.num_params():,} params, steps {step} -> {args.max_steps}, "
-          f"{TRAIN.tokens_per_step:,} tokens/step", flush=True)
+    # wrap_len is a whole number of steps, so epoch N+1 starts at token 0 exactly.
+    wrap_len = steps_per_epoch * tokens_per_step if wrap else None
+    print(f"training {model.num_params():,} params, steps {step} -> {max_steps}, "
+          f"{tokens_per_step:,} tokens/step, precision {args.precision}, "
+          f"wrap {wrap}, steps_per_epoch {steps_per_epoch}, half_epoch {half}", flush=True)
 
     model.train()
     started = time.perf_counter()
     session_start_step = step
+
+    def ckpt(path):
+        save_checkpoint(path, model, optimizer, step, val_loss, tokens_per_step,
+                        best_val, scaler if scaler.is_enabled() else None, extra)
+
     try:
-        while step < args.max_steps:
-            lr = lr_at(step, args.max_steps, TRAIN.lr, TRAIN.warmup_steps, TRAIN.min_lr_ratio)
+        while step < max_steps:
+            lr = lr_at(step, max_steps, TRAIN.lr, TRAIN.warmup_steps, TRAIN.min_lr_ratio)
             for group in optimizer.param_groups:
                 group["lr"] = lr
 
             optimizer.zero_grad(set_to_none=True)
-            base = step * TRAIN.tokens_per_step
+            base = step * tokens_per_step
             loss_sum = 0.0
-            for micro_step in range(TRAIN.grad_accum):
-                x, y = batch_at(train_data, base + micro_step * span, micro, seq, device)
-                with torch.autocast("cuda", dtype=torch.bfloat16):
+            for micro_step in range(accum):
+                x, y = batch_at(train_data, base + micro_step * span, micro, seq,
+                                device, wrap_len=wrap_len)
+                with torch.autocast("cuda", dtype=amp_dtype):
                     _, loss = model(x, y)
-                (loss / TRAIN.grad_accum).backward()
-                loss_sum += loss.item() / TRAIN.grad_accum
+                scaler.scale(loss / accum).backward()
+                loss_sum += loss.item() / accum
 
+            scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), TRAIN.grad_clip)
-            optimizer.step()
+            scaler.step(optimizer)
+            scaler.update()
             step += 1
 
             elapsed = time.perf_counter() - started
-            session_tokens = (step - session_start_step) * TRAIN.tokens_per_step
+            session_tokens = (step - session_start_step) * tokens_per_step
             record = {
                 "step": step,
-                "tokens": step * TRAIN.tokens_per_step,
+                "tokens": step * tokens_per_step,
                 "loss": round(loss_sum, 5),
                 "lr": round(lr, 7),
                 "tok_per_s": round(session_tokens / elapsed),
@@ -213,52 +290,54 @@ def main():
             print(stdout_record(record), flush=True)
             log(metrics_path, record)
 
-            if step % args.val_every == 0:
-                val_loss = evaluate(model, val_data, device, micro, seq, args.val_tokens)
+            if step % args.val_every == 0 or (half_ckpt and step % half == 0):
+                val_loss = evaluate(model, val_data, device, micro, seq,
+                                    args.val_tokens, amp_dtype)
                 print(f"  step {step}: val_loss {val_loss:.4f}", flush=True)
                 log(metrics_path, {"step": step, "val_loss": round(val_loss, 5)})
                 if val_loss < best_val:
                     best_val = val_loss
-                    save_checkpoint(best_path, model, optimizer, step, val_loss,
-                                    TRAIN.tokens_per_step, best_val)
+                    ckpt(best_path)
 
-            if step % args.checkpoint_every == 0:
-                save_checkpoint(last_path, model, optimizer, step, val_loss,
-                                TRAIN.tokens_per_step, best_val)
+            if half_ckpt and step % half == 0:
+                # Two checkpoints per epoch: halfway and epoch boundary.
+                # For 2 epochs this produces exactly 4 numbered checkpoints.
+                ckpt(run_dir / f"half_{step // half:02d}.pt")
+                ckpt(last_path)
+                print(f"  step {step}: half-epoch checkpoint {step // half:02d} saved", flush=True)
+            elif args.checkpoint_every > 0 and step % args.checkpoint_every == 0:
+                ckpt(last_path)
                 if step % 1000 == 0:
-                    save_checkpoint(run_dir / f"step_{step}.pt", model, optimizer, step,
-                                    val_loss, TRAIN.tokens_per_step, best_val)
+                    ckpt(run_dir / f"step_{step}.pt")
                     prune_history(run_dir)
 
             if args.sample_every and step % args.sample_every == 0:
-                text = sample(model, tokenizer, device)
+                text = sample(model, tokenizer, device, amp_dtype=amp_dtype)
                 with open(samples_path, "a", encoding="utf-8") as handle:
                     handle.write(f"===== step {step} =====\n{text}\n\n")
                 print(f"  step {step}: sample written", flush=True)
 
     except KeyboardInterrupt:
         print("interrupted; saving checkpoint", flush=True)
-        save_checkpoint(last_path, model, optimizer, step, val_loss,
-                        TRAIN.tokens_per_step, best_val)
+        ckpt(last_path)
         return 0
     except Exception:
         traceback.print_exc()
         try:
-            save_checkpoint(last_path, model, optimizer, step, val_loss,
-                            TRAIN.tokens_per_step, best_val)
+            ckpt(last_path)
             print(f"error at step {step}; checkpoint saved to {last_path}", flush=True)
         except Exception:
             print("checkpoint save also failed", flush=True)
         return 1
 
-    save_checkpoint(last_path, model, optimizer, step, val_loss,
-                    TRAIN.tokens_per_step, best_val)
-    final = evaluate(model, val_data, device, micro, seq, args.val_tokens)
+    ckpt(last_path)
+    final = evaluate(model, val_data, device, micro, seq, args.val_tokens, amp_dtype)
     print(f"done: step {step}, final val_loss {final:.4f}", flush=True)
     log(metrics_path, {"step": step, "final_val_loss": round(final, 5)})
     if tokenizer is not None:
         with open(samples_path, "a", encoding="utf-8") as handle:
-            handle.write(f"===== final step {step} =====\n{sample(model, tokenizer, device, 300)}\n\n")
+            handle.write(f"===== final step {step} =====\n"
+                         f"{sample(model, tokenizer, device, 300, amp_dtype)}\n\n")
     return 0
 
 
