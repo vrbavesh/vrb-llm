@@ -20,6 +20,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import sys
 import time
 import traceback
@@ -127,6 +128,39 @@ def save_checkpoint(path, model, optimizer, step, val_loss, tokens_per_step,
     raise RuntimeError(f"checkpoint save failed for {path}: {last_error}")
 
 
+def link_or_copy(src: Path, dst: Path):
+    """Make dst point at src without duplicating multi-GB checkpoint payloads."""
+    dst.unlink(missing_ok=True)
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def backup_checkpoint(src: Path, backup_dir: Path):
+    """Copy the latest checkpoint to Drive so a Colab VM wipe cannot lose it.
+
+    Overwrites a single resume.pt to keep Drive usage bounded (~6 GB), with
+    retries because Drive mounts can fail transiently.
+    """
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    dst = backup_dir / "resume.pt"
+    tmp = backup_dir / "resume.pt.tmp"
+    last_error = None
+    for attempt in range(3):
+        try:
+            tmp.unlink(missing_ok=True)
+            shutil.copy2(src, tmp)
+            os.replace(tmp, dst)
+            return
+        except Exception as error:
+            last_error = error
+            tmp.unlink(missing_ok=True)
+            print(f"  backup copy failed (attempt {attempt + 1}/3): {error}", flush=True)
+            time.sleep(3 * (attempt + 1))
+    raise RuntimeError(f"checkpoint backup failed for {dst}: {last_error}")
+
+
 def prune_history(run_dir, keep=3):
     history = sorted(run_dir.glob("step_*.pt"), key=lambda p: int(p.stem.split("_")[1]))
     for path in history[:-keep]:
@@ -158,6 +192,8 @@ def main():
     parser.add_argument("--val-every", type=int, default=250)
     parser.add_argument("--sample-every", type=int, default=500)
     parser.add_argument("--val-tokens", type=int, default=2_000_000)
+    parser.add_argument("--backup-dir", type=Path, default=None,
+                        help="copy each half-epoch checkpoint here as resume.pt (e.g. Google Drive)")
     args = parser.parse_args()
 
     run_dir = args.run_dir if args.run_dir.is_absolute() else HERE.parent / args.run_dir
@@ -302,8 +338,12 @@ def main():
             if half_ckpt and step % half == 0:
                 # Two checkpoints per epoch: halfway and epoch boundary.
                 # For 2 epochs this produces exactly 4 numbered checkpoints.
-                ckpt(run_dir / f"half_{step // half:02d}.pt")
-                ckpt(last_path)
+                numbered = run_dir / f"half_{step // half:02d}.pt"
+                ckpt(numbered)
+                link_or_copy(numbered, last_path)
+                if args.backup_dir is not None:
+                    backup_checkpoint(numbered, args.backup_dir)
+                    print(f"  step {step}: backed up to {args.backup_dir / 'resume.pt'}", flush=True)
                 print(f"  step {step}: half-epoch checkpoint {step // half:02d} saved", flush=True)
             elif args.checkpoint_every > 0 and step % args.checkpoint_every == 0:
                 ckpt(last_path)
@@ -331,6 +371,8 @@ def main():
         return 1
 
     ckpt(last_path)
+    if args.backup_dir is not None:
+        backup_checkpoint(last_path, args.backup_dir)
     final = evaluate(model, val_data, device, micro, seq, args.val_tokens, amp_dtype)
     print(f"done: step {step}, final val_loss {final:.4f}", flush=True)
     log(metrics_path, {"step": step, "final_val_loss": round(final, 5)})

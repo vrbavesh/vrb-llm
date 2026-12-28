@@ -1,9 +1,13 @@
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 import torch
+from tokenizers import Tokenizer
 
-from model.train import batch_at, half_epoch_steps
+from model.data_tinystories import encode_file
+from model.train import backup_checkpoint, batch_at, half_epoch_steps, link_or_copy
 
 
 class HalfEpochTests(unittest.TestCase):
@@ -53,6 +57,56 @@ class WrapBatchTests(unittest.TestCase):
         first = batch_at(self.data, 0, 2, 4, "cpu", wrap_len=wrap_len)[0]
         second = batch_at(self.data, wrap_len, 2, 4, "cpu", wrap_len=wrap_len)[0]
         self.assertTrue(torch.equal(first, second))
+
+
+class TinyStoriesEncodingTests(unittest.TestCase):
+    def test_eos_after_each_story_and_token_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "tiny.txt"
+            source.write_text("Once upon a time\nA cat sat on a mat\nThe cat slept well\n",
+                              encoding="utf-8")
+            tok = Tokenizer.from_file(str(Path(__file__).resolve().parents[2]
+                                          / "tokenizer" / "artifacts" / "tokenizer.json"))
+            tok.no_truncation()
+            tok.no_padding()
+            array, stories, chars = encode_file(source, tok, max_tokens=1000)
+            self.assertEqual(stories, 3)
+            self.assertEqual(int((array == 3).sum()), 3)  # <eos> after each story
+            self.assertLessEqual(array.size, 1000)
+            self.assertEqual(array.dtype, np.uint16)
+
+    def test_cap_truncates_exact_length(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "tiny.txt"
+            source.write_text("Hello world\n" * 40, encoding="utf-8")
+            tok = Tokenizer.from_file(str(Path(__file__).resolve().parents[2]
+                                          / "tokenizer" / "artifacts" / "tokenizer.json"))
+            tok.no_truncation()
+            tok.no_padding()
+            array, _, _ = encode_file(source, tok, max_tokens=25)
+            self.assertEqual(array.size, 25)
+
+
+class CheckpointBackupTests(unittest.TestCase):
+    def test_link_or_copy_matches_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "half_01.pt"
+            dst = Path(tmp) / "last.pt"
+            src.write_bytes(b"checkpoint payload")
+            link_or_copy(src, dst)
+            self.assertEqual(dst.read_bytes(), src.read_bytes())
+
+    def test_backup_writes_resume_pt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "half_01.pt"
+            backup = Path(tmp) / "drive"
+            src.write_bytes(b"v1")
+            backup_checkpoint(src, backup)
+            self.assertEqual((backup / "resume.pt").read_bytes(), b"v1")
+            src.write_bytes(b"v2")
+            backup_checkpoint(src, backup)
+            self.assertEqual((backup / "resume.pt").read_bytes(), b"v2")
+            self.assertFalse((backup / "resume.pt.tmp").exists())
 
 
 if __name__ == "__main__":
